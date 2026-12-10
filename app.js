@@ -461,6 +461,11 @@ function renderNsup(){
       </div>
     </div>`;
   });
+  html+=`<div style="padding:8px 0 24px">
+    <button onclick="exportNsupXlsx()" style="width:100%;padding:13px;background:var(--canvas);border:1.5px solid var(--blue);border-radius:var(--r-lg);color:var(--blue);font-size:15px;font-weight:600;font-family:inherit;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:8px;-webkit-tap-highlight-color:transparent">
+      📊 ${S.lang==='ko'?'점검 결과 Excel 내보내기':S.lang==='zh'?'导出检查结果 Excel':'Export Results to Excel (.xlsx)'}
+    </button>
+  </div>`;
   html+=`</div>`;
   return html;
 }
@@ -985,6 +990,186 @@ function exportCSV(){
   a.click();
   document.body.removeChild(a);
   URL.revokeObjectURL(url);
+}
+
+// 점검 유형에 맞는 내보내기 (중점관리 → CSV, 신규협력사 → 평가 양식 .xlsx)
+// 실패 시 false 반환 (팀/관리자 일괄 저장에서 성공 건수 집계용)
+function exportResults(){return S.auditType==='nsup'?exportNsupXlsx():exportCSV();}
+
+// ─── 신규협력사 EXCEL(.xlsx) 내보내기 ─────────
+// data/nsup_template.xlsx (신규 등록 평가 체크리스트 원본 양식)에 점검 결과를 채워 내려받는다.
+// 템플릿은 무압축(stored) zip으로 저장돼 있어 라이브러리 없이 읽고 쓴다.
+//  · 평가 결과 시트: 협력회사명·소재국가·거래법인·평가일
+//  · Check List 시트: 판정결과(D)·검토의견(G). 점수(E)·총점·결과는 양식의 수식이 그대로 계산
+const NSUP_XLSX_TPL='data/nsup_template.xlsx';
+const NSUP_XLSX_GRADE={conformance:'Conformance',minor:'Minor',major:'Major',priority:'Priority',na:'N/A'};
+let _nsupTpl=null;
+
+const _crcT=(()=>{const t=new Uint32Array(256);for(let n=0;n<256;n++){let c=n;for(let k=0;k<8;k++)c=c&1?0xEDB88320^(c>>>1):c>>>1;t[n]=c>>>0;}return t;})();
+function crc32(b){let c=0xFFFFFFFF;for(let i=0;i<b.length;i++)c=_crcT[(c^b[i])&255]^(c>>>8);return(c^0xFFFFFFFF)>>>0;}
+
+// zip → [{name,data:Uint8Array}] (stored, 또는 브라우저가 지원하면 deflate)
+async function zipRead(u8){
+  const dv=new DataView(u8.buffer,u8.byteOffset,u8.byteLength);
+  let eocd=-1;
+  for(let i=u8.length-22;i>=0;i--){if(dv.getUint32(i,true)===0x06054b50){eocd=i;break;}}
+  if(eocd<0)throw new Error('invalid zip');
+  const n=dv.getUint16(eocd+10,true),dec=new TextDecoder(),out=[];
+  let p=dv.getUint32(eocd+16,true);
+  for(let k=0;k<n;k++){
+    const method=dv.getUint16(p+10,true),csize=dv.getUint32(p+20,true);
+    const nl=dv.getUint16(p+28,true),el=dv.getUint16(p+30,true),cl=dv.getUint16(p+32,true),lho=dv.getUint32(p+42,true);
+    const name=dec.decode(u8.subarray(p+46,p+46+nl));
+    const start=lho+30+dv.getUint16(lho+26,true)+dv.getUint16(lho+28,true);
+    const raw=u8.subarray(start,start+csize);
+    let data;
+    if(method===0)data=raw.slice();
+    else if(method===8&&typeof DecompressionStream!=='undefined')
+      data=new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer());
+    else throw new Error('unsupported zip method '+method);
+    out.push({name,data});
+    p+=46+nl+el+cl;
+  }
+  return out;
+}
+
+// [{name,data}] → xlsx Blob (stored)
+function zipWrite(files){
+  const enc=new TextEncoder(),parts=[],cen=[];let off=0;
+  for(const f of files){
+    const nm=enc.encode(f.name),d=f.data,crc=crc32(d);
+    const h=new Uint8Array(30+nm.length),hv=new DataView(h.buffer);
+    hv.setUint32(0,0x04034b50,true);hv.setUint16(4,20,true);hv.setUint16(6,0x0800,true);
+    hv.setUint16(12,0x21,true);hv.setUint32(14,crc,true);hv.setUint32(18,d.length,true);hv.setUint32(22,d.length,true);
+    hv.setUint16(26,nm.length,true);h.set(nm,30);
+    const c=new Uint8Array(46+nm.length),cv=new DataView(c.buffer);
+    cv.setUint32(0,0x02014b50,true);cv.setUint16(4,20,true);cv.setUint16(6,20,true);cv.setUint16(8,0x0800,true);
+    cv.setUint16(14,0x21,true);cv.setUint32(16,crc,true);cv.setUint32(20,d.length,true);cv.setUint32(24,d.length,true);
+    cv.setUint16(28,nm.length,true);cv.setUint32(42,off,true);c.set(nm,46);
+    parts.push(h,d);cen.push(c);off+=h.length+d.length;
+  }
+  const e=new Uint8Array(22),ev=new DataView(e.buffer);
+  ev.setUint32(0,0x06054b50,true);ev.setUint16(8,files.length,true);ev.setUint16(10,files.length,true);
+  ev.setUint32(12,cen.reduce((a,c)=>a+c.length,0),true);ev.setUint32(16,off,true);
+  return new Blob([...parts,...cen,e],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'});
+}
+
+// ── 시트 XML 셀 편집 (템플릿에 이미 있는 셀만, 스타일 유지) ──
+function xEsc(s){return String(s).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g,'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+function xCell(xml,ref,fn){
+  const re=new RegExp(`<c r="${ref}"(?=[\\s>/])([^>]*?)(?:\\/>|>([\\s\\S]*?)<\\/c>)`);
+  if(!re.test(xml))throw new Error('template cell missing: '+ref);
+  return xml.replace(re,(m,attrs,inner)=>fn(attrs.replace(/\s+$/,''),inner||''));
+}
+// 문자열 값 (빈 값이면 셀 비움)
+function xSetStr(xml,ref,text){
+  return xCell(xml,ref,attrs=>{
+    const s=(attrs.match(/\ss="\d+"/)||[''])[0];
+    return text==null||text===''?`<c r="${ref}"${s}/>`:`<c r="${ref}"${s} t="inlineStr"><is><t xml:space="preserve">${xEsc(text)}</t></is></c>`;
+  });
+}
+// 수식은 유지하고 캐시 값만 교체 (null → 캐시 제거, Excel이 열 때 재계산)
+function xSetCached(xml,ref,val){
+  return xCell(xml,ref,(attrs,inner)=>{
+    const f=(inner.match(/<f[\s\S]*?<\/f>/)||[''])[0];
+    let a=attrs.replace(/\st="[^"]*"/,'');
+    if(val==null)return`<c r="${ref}"${a}>${f}</c>`;
+    if(typeof val==='string')a+=' t="str"';
+    return`<c r="${ref}"${a}>${f}<v>${xEsc(val)}</v></c>`;
+  });
+}
+function xSharedStrings(xml){
+  return(xml.match(/<si>[\s\S]*?<\/si>/g)||[]).map(si=>(si.match(/<t[^>]*>[\s\S]*?<\/t>/g)||[]).map(t=>t.replace(/<[^>]+>/g,'')).join('')
+    .replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&apos;/g,"'").replace(/&amp;/g,'&'));
+}
+
+// 검토의견(G열): 위반 문항 목록, 양식과 같은 "1: …" 번호 형식. 없으면 null(양식 기본값 유지)
+function nsupReviewText(it){
+  const lines=[];
+  if((S.nsupNA||{})[it.id])lines.push('해당 없음 (N/A)');
+  else{
+    const ans=(S.nsupAns||{})[it.id]||{};
+    (NSUP_Q[it.id]||[]).forEach(q=>{
+      const a=ans[q.id];
+      if(!a||a==='na')return;
+      if(q.inv?(a==='yes'):(a==='no'))lines.push(`[${RL[q.sev]||q.sev}] ${q.q} → ${a==='yes'?'예':'아니오'}`);
+    });
+  }
+  return lines.length?lines.map((l,i)=>`${i+1}: ${l}`).join('\n'):null;
+}
+
+// 양식 '평가 결과'!E6 수식과 동일한 판정 (캐시 값용)
+function nsupTplResult(rows,sum){
+  const ess=rows.some(r=>r.it.gubun==='필수'&&r.score===0);
+  const cond=rows.some(r=>r.it.gubun==='조건부필수'&&r.score===0);
+  if(sum>=80)return ess?'FAIL':cond?'CONDITIONAL PASS':'PASS';
+  if(sum>=60)return ess?'FAIL':'CONDITIONAL PASS';
+  return'FAIL';
+}
+
+async function exportNsupXlsx(){
+  try{
+    if(!_nsupTpl){
+      const res=await fetch(NSUP_XLSX_TPL,{cache:'no-cache'});
+      if(!res.ok)throw new Error('template HTTP '+res.status);
+      _nsupTpl=await zipRead(new Uint8Array(await res.arrayBuffer()));
+    }
+    // 이하 동기 처리 — 팀/관리자 일괄 저장이 전역 S를 바꿔 끼우므로 await 이후 S를 한 번에 사용
+    const dec=new TextDecoder(),enc=new TextEncoder();
+    const get=n=>{const f=_nsupTpl.find(x=>x.name===n);if(!f)throw new Error('template part missing: '+n);return dec.decode(f.data);};
+    const ss=xSharedStrings(get('xl/sharedStrings.xml'));
+    const today=new Date().toISOString().slice(0,10);
+
+    // Check List (sheet2): B열 Audit ID로 행 찾기
+    let cl=get('xl/worksheets/sheet2.xml');
+    const rowOf={};
+    (cl.match(/<c r="B\d+"[^>]*t="s"[^>]*><v>\d+<\/v><\/c>/g)||[]).forEach(c=>{
+      const m=c.match(/r="B(\d+)"[\s\S]*<v>(\d+)<\/v>/);rowOf[ss[+m[2]]]=m[1];
+    });
+    const rows=NSUP_ITEMS.map(it=>{
+      const g=nsupGrade(it.id);
+      return{it,grade:g.done?g.grade:null,score:g.done?nsupScore(it,g.grade):null};
+    });
+    rows.forEach(({it,grade,score})=>{
+      const r=rowOf[it.id];
+      if(!r)throw new Error('template row missing: '+it.id);
+      cl=xSetStr(cl,'D'+r,grade?NSUP_XLSX_GRADE[grade]:'');
+      cl=xSetCached(cl,'E'+r,score);
+      const rv=nsupReviewText(it);
+      if(rv)cl=xSetStr(cl,'G'+r,rv);
+    });
+
+    // 평가 결과 (sheet1)
+    let sum=null,result=null;
+    if(rows.every(r=>r.grade)){sum=rows.reduce((a,r)=>a+r.score,0);result=nsupTplResult(rows,sum);}
+    let rs=get('xl/worksheets/sheet1.xml');
+    rs=xSetStr(rs,'C3',S.supplierName||'');
+    rs=xSetStr(rs,'E3',S.country||'');
+    rs=xSetStr(rs,'C4',[S.subsidiary,S.gbm].filter(Boolean).join(' / '));
+    rs=xSetStr(rs,'E4',today);
+    rs=xSetCached(rs,'C6',sum);
+    rs=xSetCached(rs,'E6',result);
+
+    // 열 때 수식 전체 재계산
+    const wb=get('xl/workbook.xml').replace(/<calcPr(?![^>]*fullCalcOnLoad)/,'<calcPr fullCalcOnLoad="1"');
+
+    const repl={'xl/worksheets/sheet1.xml':rs,'xl/worksheets/sheet2.xml':cl,'xl/workbook.xml':wb};
+    const blob=zipWrite(_nsupTpl.map(f=>repl[f.name]!=null?{name:f.name,data:enc.encode(repl[f.name])}:f));
+
+    const url=URL.createObjectURL(blob);
+    const a=document.createElement('a');
+    a.href=url;
+    a.download=`Samsung_New_Supplier_Audit_${(S.vendorCode||S.supplierName||S.country||'Report').replace(/[\s\\/:*?"<>|]/g,'_')}_${today}.xlsx`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(()=>URL.revokeObjectURL(url),1000);
+    return true;
+  }catch(e){
+    console.error(e);
+    alert((S.lang==='en'?'Excel export failed: ':'Excel 내보내기 실패: ')+e.message);
+    return false;
+  }
 }
 
 function screenLanding(){
@@ -2117,8 +2302,8 @@ const MANUAL_SECTIONS=[
    ko:{title:'점검 마무리 — AI 발견사항 정리',desc:'항목 점검을 마친 뒤 <b>📝 AI 발견사항 정리</b>를 누르면, 그 항목의 위반 문항·메모·AI 판정 근거를 종합해 보고서용 <b>Findings</b>와 <b>Reference</b> 문장으로 정리해 줍니다. 홈 화면 상단의 <b>📝 AI 발견사항 전체 요약</b>은 점검한 모든 항목을 한 번에 정리합니다.',steps:['정리된 문장은 그대로 Excel 내보내기에 반영됩니다.','<b>다시 생성</b>으로 재작성, <b>삭제</b>로 지울 수 있습니다.','메모를 자세히 적어둘수록 정리 품질이 좋아집니다.','AI 초안이므로 감사자가 검토·확정하세요.']},
    en:{title:'Wrap Up — AI Findings Summary',desc:'After assessing an item, tap <b>📝 AI Findings Summary</b> to combine its violated questions, your notes, and the AI rationale into report-ready <b>Findings</b> and <b>Reference</b> text. On the home screen, <b>📝 Summarize All Findings</b> does this for every assessed item at once.',steps:['The summary text flows straight into the Excel export.','Use <b>Regenerate</b> to rewrite it or <b>Delete</b> to remove it.','The more detail you put in your notes, the better the summary.','It is an AI draft — the auditor reviews and finalizes.']}},
   {n:'09',img:'manual/excel.png',
-   ko:{title:'점검 결과 Excel(CSV) 내보내기',desc:'홈 <b>점검 항목</b> 탭 맨 아래의 <b>📊 점검 결과 Excel 내보내기</b> 버튼을 누르면 CSV 파일이 다운로드됩니다.',steps:['등급·발견사항·메모·사진 수가 포함됩니다.','다운로드된 .csv 파일은 Excel에서 바로 열립니다.']},
-   en:{title:'Export Results to Excel (CSV)',desc:'At the bottom of the <b>Audit Items</b> tab, tap <b>📊 Export Results to Excel</b> to download a CSV.',steps:['Includes ratings, findings, notes and photo counts.','The .csv opens directly in Excel.']}},
+   ko:{title:'점검 결과 Excel(CSV) 내보내기',desc:'홈 <b>점검 항목</b> 탭 맨 아래의 <b>📊 점검 결과 Excel 내보내기</b> 버튼을 누르면 CSV 파일이 다운로드됩니다.',steps:['등급·발견사항·메모·사진 수가 포함됩니다.','다운로드된 .csv 파일은 Excel에서 바로 열립니다.','신규협력사 점검은 항목 목록 맨 아래 버튼을 누르면 신규 등록 평가 양식(.xlsx)에 판정결과·검토의견이 채워져 내려받아집니다.']},
+   en:{title:'Export Results to Excel (CSV)',desc:'At the bottom of the <b>Audit Items</b> tab, tap <b>📊 Export Results to Excel</b> to download a CSV.',steps:['Includes ratings, findings, notes and photo counts.','The .csv opens directly in Excel.','For a New Supplier Check, the button at the bottom of the item list downloads the new-registration evaluation form (.xlsx) filled with each item’s grade and review notes.']}},
   {n:'10',img:'manual/fab.png',
    ko:{title:'그 밖의 질문 — AI 도우미',desc:'특정 항목과 무관한 <b>전반적인 질문</b>은 어느 화면에서든 우측 하단 <b>✦</b> 버튼으로 AI 도우미를 열어 물어보세요.',steps:['문서 사진을 첨부하면 OCR로 읽어 분석합니다.','질문을 입력하면 심사 기준에 근거해 답변합니다.','특정 항목에 대한 질문은 그 항목 화면의 <b>🤖 AI 자동판정</b>에서 물어야 더 정확합니다(기능 안내 06).']},
    en:{title:'Other Questions — AI Assistant',desc:'For <b>general questions</b> not tied to a specific item, tap the <b>✦</b> button (bottom-right) on any screen to open the AI assistant.',steps:['Attach a document photo and it will be read via OCR and analyzed.','Type a question and it answers based on the audit standard.','For item-specific questions, ask from that item’s <b>🤖 AI Auto-Judge</b> instead — it is more accurate (see Feature 06).']}},
@@ -2388,13 +2573,12 @@ async function teamExportAll(selOnly){
       const data=await res.json();
       if(!res.ok||!data.session)continue;
       S={...initState(),...data.session};
-      exportCSV();  // vendorCode 포함 파일명으로 다운로드
-      ok++;
+      if(await exportResults()!==false)ok++;  // 유형별(CSV / 신규협력사 xlsx), vendorCode 포함 파일명
       await new Promise(r=>setTimeout(r,700)); // 브라우저 다중 다운로드 간격
     }catch(e){/* 개별 실패 무시 */}
   }
   S=savedS;_teamExporting=false;render();
-  alert(ko?`${ok}건의 점검을 엑셀(CSV) 파일로 저장했습니다.`:`Saved ${ok} audit(s) as Excel (CSV) files.`);
+  alert(ko?`${ok}건의 점검을 엑셀 파일로 저장했습니다.`:`Saved ${ok} audit(s) as Excel files.`);
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -2470,12 +2654,12 @@ async function adminExportAll(selOnly){
       const data=await res.json();
       if(!res.ok||!data.session)continue;
       S={...initState(),...data.session};
-      exportCSV();ok++;
+      if(await exportResults()!==false)ok++;
       await new Promise(r=>setTimeout(r,700));
     }catch(e){/* 개별 실패 무시 */}
   }
   S=savedS;_adminExporting=false;render();
-  alert(ko?`${ok}건의 점검을 엑셀(CSV) 파일로 저장했습니다.`:`Saved ${ok} audit(s) as Excel (CSV) files.`);
+  alert(ko?`${ok}건의 점검을 엑셀 파일로 저장했습니다.`:`Saved ${ok} audit(s) as Excel files.`);
 }
 function screenAdmin(){
   const ko=S.lang!=='en';
